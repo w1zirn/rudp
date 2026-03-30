@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use crate::ClientArgs;
 use crate::packet::{
     TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN, TcpHeaderFields, build_ipv4_tcp_packet,
-    flags_to_string, parse_ipv4_tcp,
+    flags_to_string,
 };
 use crate::raw_socket::{RawSocket, format_socket};
 use crate::util::{generate_isn, infer_source_ip, next_ip_identification};
@@ -61,26 +61,17 @@ pub fn run(args: ClientArgs) -> Result<()> {
 
         let deadline = Instant::now() + handshake_timeout;
         while Instant::now() < deadline {
-            let Some(size) = receiver.recv(&mut buffer)? else {
+            let Some(packet) = receiver.recv_tcp_filtered(&mut buffer, |p| {
+                p.matches(
+                    args.remote_ip,
+                    source_ip,
+                    args.remote_port,
+                    args.source_port,
+                )
+            })?
+            else {
                 continue;
             };
-
-            let Some(packet) = parse_ipv4_tcp(&buffer[..size]) else {
-                continue;
-            };
-
-            if !is_expected_peer_packet(
-                packet.ip.src,
-                packet.ip.dst,
-                packet.tcp.src_port,
-                packet.tcp.dst_port,
-                args.remote_ip,
-                source_ip,
-                args.remote_port,
-                args.source_port,
-            ) {
-                continue;
-            }
 
             if packet.tcp.flags & TCP_FLAG_RST != 0 {
                 bail!(
@@ -169,20 +160,4 @@ pub fn run(args: ClientArgs) -> Result<()> {
         format_socket(args.remote_ip, args.remote_port),
         args.syn_retries
     )
-}
-
-fn is_expected_peer_packet(
-    packet_src_ip: Ipv4Addr,
-    packet_dst_ip: Ipv4Addr,
-    packet_src_port: u16,
-    packet_dst_port: u16,
-    expected_remote_ip: Ipv4Addr,
-    expected_local_ip: Ipv4Addr,
-    expected_remote_port: u16,
-    expected_local_port: u16,
-) -> bool {
-    packet_src_ip == expected_remote_ip
-        && packet_dst_ip == expected_local_ip
-        && packet_src_port == expected_remote_port
-        && packet_dst_port == expected_local_port
 }

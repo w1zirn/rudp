@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+use crate::packet::{ParsedIpv4TcpPacket, parse_ipv4_tcp};
+
 pub struct RawSocket {
     fd: OwnedFd,
 }
@@ -83,6 +85,29 @@ impl RawSocket {
         }
 
         Ok(Some(received as usize))
+    }
+
+    pub fn recv_tcp<'a>(&self, buffer: &'a mut [u8]) -> Result<Option<ParsedIpv4TcpPacket<'a>>> {
+        match self.recv(buffer)? {
+            Some(size) => Ok(parse_ipv4_tcp(&buffer[..size])),
+            None => Ok(None),
+        }
+    }
+
+    pub fn recv_tcp_filtered<'a, F>(
+        &self,
+        buffer: &'a mut [u8],
+        mut filter: F,
+    ) -> Result<Option<ParsedIpv4TcpPacket<'a>>>
+    where
+        F: FnMut(&ParsedIpv4TcpPacket) -> bool,
+    {
+        if let Some(packet) = self.recv_tcp(buffer)? {
+            if filter(&packet) {
+                return Ok(Some(packet));
+            }
+        }
+        Ok(None)
     }
 
     fn set_ip_hdrincl(&self) -> Result<()> {

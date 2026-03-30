@@ -7,7 +7,7 @@ use anyhow::Result;
 use crate::ServerArgs;
 use crate::packet::{
     TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN, TcpHeaderFields, build_ipv4_tcp_packet,
-    flags_to_string, parse_ipv4_tcp,
+    flags_to_string,
 };
 use crate::raw_socket::{RawSocket, format_socket};
 use crate::util::{generate_isn, next_ip_identification};
@@ -48,105 +48,95 @@ pub fn run(args: ServerArgs) -> Result<()> {
     let resend_interval = Duration::from_millis(args.synack_interval_ms);
 
     loop {
-        if let Some(size) = receiver.recv(&mut buffer)? {
-            if let Some(packet) = parse_ipv4_tcp(&buffer[..size]) {
-                if !packet_matches_listener(
-                    packet.ip.dst,
-                    packet.tcp.dst_port,
-                    args.listen_ip,
-                    args.listen_port,
-                ) {
-                    continue;
-                }
+        if let Some(packet) =
+            receiver.recv_tcp_filtered(&mut buffer, |p| p.matches_listener(args.listen_ip, args.listen_port))?
+        {
+            let key = ConnectionKey {
+                client_ip: packet.ip.src,
+                client_port: packet.tcp.src_port,
+                server_ip: packet.ip.dst,
+                server_port: packet.tcp.dst_port,
+            };
 
-                let key = ConnectionKey {
-                    client_ip: packet.ip.src,
-                    client_port: packet.tcp.src_port,
-                    server_ip: packet.ip.dst,
-                    server_port: packet.tcp.dst_port,
-                };
+            if packet.tcp.flags & TCP_FLAG_RST != 0 {
+                pending.remove(&key);
+                println!(
+                    "[server] drop state on peer RST from {}",
+                    format_socket(packet.ip.src, packet.tcp.src_port)
+                );
+                continue;
+            }
 
-                if packet.tcp.flags & TCP_FLAG_RST != 0 {
-                    pending.remove(&key);
-                    println!(
-                        "[server] drop state on peer RST from {}",
-                        format_socket(packet.ip.src, packet.tcp.src_port)
+            if packet.tcp.flags & TCP_FLAG_SYN != 0 && packet.tcp.flags & TCP_FLAG_ACK == 0 {
+                let needs_refresh = pending
+                    .get(&key)
+                    .map(|state| state.client_isn != packet.tcp.sequence_number)
+                    .unwrap_or(true);
+
+                if needs_refresh {
+                    let client = SocketAddrV4::new(packet.ip.src, packet.tcp.src_port);
+                    let server = SocketAddrV4::new(packet.ip.dst, packet.tcp.dst_port);
+                    let server_isn = generate_isn(server, client);
+                    pending.insert(
+                        key,
+                        PendingHandshake {
+                            client_isn: packet.tcp.sequence_number,
+                            server_isn,
+                            window_size: args.window_size,
+                            last_syn_ack_at: Instant::now(),
+                            retries: 0,
+                        },
                     );
-                    continue;
                 }
 
-                if packet.tcp.flags & TCP_FLAG_SYN != 0 && packet.tcp.flags & TCP_FLAG_ACK == 0 {
-                    let needs_refresh = pending
-                        .get(&key)
-                        .map(|state| state.client_isn != packet.tcp.sequence_number)
-                        .unwrap_or(true);
+                if let Some(state) = pending.get_mut(&key) {
+                    send_syn_ack(&sender, key, state)?;
+                    state.last_syn_ack_at = Instant::now();
+                    state.retries = state.retries.saturating_add(1);
+                    println!(
+                        "[server] SYN from {} seq={} -> SYN-ACK seq={} ack={}",
+                        format_socket(packet.ip.src, packet.tcp.src_port),
+                        packet.tcp.sequence_number,
+                        state.server_isn,
+                        packet.tcp.sequence_number.wrapping_add(1)
+                    );
+                }
+                continue;
+            }
 
-                    if needs_refresh {
-                        let client = SocketAddrV4::new(packet.ip.src, packet.tcp.src_port);
-                        let server = SocketAddrV4::new(packet.ip.dst, packet.tcp.dst_port);
-                        let server_isn = generate_isn(server, client);
-                        pending.insert(
-                            key,
-                            PendingHandshake {
-                                client_isn: packet.tcp.sequence_number,
-                                server_isn,
-                                window_size: args.window_size,
-                                last_syn_ack_at: Instant::now(),
-                                retries: 0,
-                            },
-                        );
-                    }
-
-                    if let Some(state) = pending.get_mut(&key) {
-                        send_syn_ack(&sender, key, state)?;
-                        state.last_syn_ack_at = Instant::now();
-                        state.retries = state.retries.saturating_add(1);
+            if packet.tcp.flags & TCP_FLAG_ACK != 0 {
+                if let Some(state) = pending.get(&key) {
+                    let expected_ack = state.server_isn.wrapping_add(1);
+                    let expected_seq = state.client_isn.wrapping_add(1);
+                    if packet.tcp.acknowledgement_number == expected_ack
+                        && packet.tcp.sequence_number == expected_seq
+                    {
+                        established += 1;
                         println!(
-                            "[server] SYN from {} seq={} -> SYN-ACK seq={} ack={}",
+                            "[server] handshake established with {} seq={} ack={}",
                             format_socket(packet.ip.src, packet.tcp.src_port),
                             packet.tcp.sequence_number,
-                            state.server_isn,
-                            packet.tcp.sequence_number.wrapping_add(1)
+                            packet.tcp.acknowledgement_number
                         );
-                    }
+                        pending.remove(&key);
 
-                    continue;
-                }
-
-                if packet.tcp.flags & TCP_FLAG_ACK != 0 {
-                    if let Some(state) = pending.get(&key) {
-                        let expected_ack = state.server_isn.wrapping_add(1);
-                        let expected_seq = state.client_isn.wrapping_add(1);
-                        if packet.tcp.acknowledgement_number == expected_ack
-                            && packet.tcp.sequence_number == expected_seq
-                        {
-                            established += 1;
+                        if args.accept_count != 0 && established >= args.accept_count {
                             println!(
-                                "[server] handshake established with {} seq={} ack={}",
-                                format_socket(packet.ip.src, packet.tcp.src_port),
-                                packet.tcp.sequence_number,
-                                packet.tcp.acknowledgement_number
+                                "[server] reached accept_count={}, exit",
+                                args.accept_count
                             );
-                            pending.remove(&key);
-
-                            if args.accept_count != 0 && established >= args.accept_count {
-                                println!(
-                                    "[server] reached accept_count={}, exit",
-                                    args.accept_count
-                                );
-                                return Ok(());
-                            }
-                        } else {
-                            println!(
-                                "[server] ignore ACK from {} flags={} seq={} ack={} expected_seq={} expected_ack={}",
-                                format_socket(packet.ip.src, packet.tcp.src_port),
-                                flags_to_string(packet.tcp.flags),
-                                packet.tcp.sequence_number,
-                                packet.tcp.acknowledgement_number,
-                                expected_seq,
-                                expected_ack
-                            );
+                            return Ok(());
                         }
+                    } else {
+                        println!(
+                            "[server] ignore ACK from {} flags={} seq={} ack={} expected_seq={} expected_ack={}",
+                            format_socket(packet.ip.src, packet.tcp.src_port),
+                            flags_to_string(packet.tcp.flags),
+                            packet.tcp.sequence_number,
+                            packet.tcp.acknowledgement_number,
+                            expected_seq,
+                            expected_ack
+                        );
                     }
                 }
             }
@@ -184,16 +174,6 @@ pub fn run(args: ServerArgs) -> Result<()> {
             );
         }
     }
-}
-
-fn packet_matches_listener(
-    packet_dst_ip: Ipv4Addr,
-    packet_dst_port: u16,
-    listen_ip: Ipv4Addr,
-    listen_port: u16,
-) -> bool {
-    packet_dst_port == listen_port
-        && (listen_ip == Ipv4Addr::UNSPECIFIED || packet_dst_ip == listen_ip)
 }
 
 fn send_syn_ack(sender: &RawSocket, key: ConnectionKey, state: &PendingHandshake) -> Result<()> {

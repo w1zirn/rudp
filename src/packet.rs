@@ -136,6 +136,26 @@ pub fn parse_ipv4_tcp(packet: &[u8]) -> Option<ParsedIpv4TcpPacket<'_>> {
     })
 }
 
+impl<'a> ParsedIpv4TcpPacket<'a> {
+    pub fn matches(
+        &self,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+    ) -> bool {
+        self.ip.src == src_ip
+            && self.ip.dst == dst_ip
+            && self.tcp.src_port == src_port
+            && self.tcp.dst_port == dst_port
+    }
+
+    pub fn matches_listener(&self, listen_ip: Ipv4Addr, listen_port: u16) -> bool {
+        self.tcp.dst_port == listen_port
+            && (listen_ip.is_unspecified() || self.ip.dst == listen_ip)
+    }
+}
+
 pub fn flags_to_string(flags: u8) -> String {
     let mut parts = Vec::new();
     if flags & TCP_FLAG_FIN != 0 {
