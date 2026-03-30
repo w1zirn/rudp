@@ -1,11 +1,44 @@
 # Raw Socket TCP Handshake Demo
 
-这个仓库演示如何只用 raw socket 手工复刻 TCP 三次握手。
+这个仓库演示如何只用 raw socket 手工复刻 TCP 三次握手，并在握手后继续承载后续数据。
 
 包含两个子命令：
 
-- `client`：手工发 `SYN`，接 `SYN-ACK`，再发最终 `ACK`。它可以和普通 TCP 服务端完成握手。
-- `server`：手工监听 `SYN` 并回 `SYN-ACK`。它的目标是和本仓库的 raw client 完成握手。
+- `client`：手工发 `SYN`，接 `SYN-ACK`，再发最终 `ACK`。它既可以只做握手，也可以把本地 UDP 数据封装进伪装 TCP payload 发给远端。
+- `server`：手工监听 `SYN` 并回 `SYN-ACK`。它既可以只完成握手，也可以把收到的伪装 TCP payload 转发到目标 UDP 服务，并把响应再回传给 client。
+
+## 数据阶段行为
+
+数据阶段是“伪装优先”的最小实现，不做 TCP 可靠性保证：
+
+- 不关心丢包，不重传数据。
+- 不实现滑动窗口或拥塞控制。
+- `seq` 只按本端发送节奏单调递增。
+- `ack` 只跟踪“当前观察到的对端实时值”，不追求严格正确。
+- 每次收到带 payload 的数据包，都有 10% 概率额外回一个空的 `ACK` 帧，主要用于伪装流量形态。
+
+这更接近 `udp2raw` 的思路，而不是实现一个真正可用的 TCP 栈。
+
+## Relay 模式
+
+开启 relay 模式后，整体路径如下：
+
+```text
+local app <-> UDP <-> client(raw TCP disguise) <-> server(raw TCP disguise) <-> UDP <-> target app
+```
+
+参数约定：
+
+- `client` 传 `--udp-listen-port` 后进入 relay 模式，并在本地 `--udp-listen-ip/--udp-listen-port` 监听 UDP。
+- `server` 同时传 `--udp-target-ip` 和 `--udp-target-port` 后进入 relay 模式，并把数据转发到这个固定的 UDP 目标。
+- 如果不传这些参数，行为仍然和之前一样，只做握手演示。
+
+当前实现的限制：
+
+- `client` 会把服务端回来的 UDP 数据发给“最近一个给它发过 UDP 包的本地 peer”。
+- 更适合单个本地 UDP 客户端场景。
+- `server` 在 relay 模式下会为每个已建立的 raw 连接创建一个独立 UDP socket，再把目标 UDP 的响应回送给对应 client。
+- `accept_count` 仍然主要用于“纯握手模式”的退出条件；relay 模式下 server 会持续运行。
 
 ## 前提
 
@@ -257,6 +290,38 @@ sudo cargo run -- client \
 ```
 
 如果 client 和 server 都在同一台机器上做“真实 IP 自连”实验，把 `remote-ip` 和 `source-ip` 都换成本机实际地址即可，但这种路径的行为会更依赖系统路由和接口选择，优先级低于双机测试。
+
+## Relay 示例
+
+假设：
+
+- raw server 监听 `192.168.1.10:9000`
+- 目标 UDP 服务在 `127.0.0.1:5353`
+- client 本地给应用暴露一个 UDP 入口 `127.0.0.1:6000`
+
+先启动 server：
+
+```bash
+sudo cargo run -- server \
+  --listen-ip 192.168.1.10 \
+  --listen-port 9000 \
+  --udp-target-ip 127.0.0.1 \
+  --udp-target-port 5353
+```
+
+再启动 client：
+
+```bash
+sudo cargo run -- client \
+  --remote-ip 192.168.1.10 \
+  --remote-port 9000 \
+  --source-ip 192.168.1.20 \
+  --source-port 40000 \
+  --udp-listen-ip 127.0.0.1 \
+  --udp-listen-port 6000
+```
+
+之后本地应用把 UDP 数据发到 `127.0.0.1:6000` 即可，client 会把这些 payload 伪装进 raw TCP 数据段发给 server，server 再把数据转给 `127.0.0.1:5353`，返回路径同理。
 
 ### 6. 可选抓包验证
 

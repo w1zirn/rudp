@@ -35,6 +35,17 @@ pub fn next_ip_identification(seed: u32, salt: u32) -> u16 {
     mixed as u16
 }
 
+pub fn pseudo_random_percent(percent: u8, salt: u64) -> bool {
+    match percent {
+        0 => false,
+        100..=u8::MAX => true,
+        _ => {
+            let seed = now_nanos() ^ ((std::process::id() as u64) << 32) ^ salt;
+            mix64(seed) % 100 < percent as u64
+        }
+    }
+}
+
 fn now_nanos() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -49,4 +60,15 @@ fn mix64(mut x: u64) -> u64 {
     x = x.wrapping_mul(0xc4ceb9fe1a85ec53);
     x ^= x >> 33;
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pseudo_random_percent;
+
+    #[test]
+    fn pseudo_random_percent_handles_edges() {
+        assert!(!pseudo_random_percent(0, 1));
+        assert!(pseudo_random_percent(100, 1));
+    }
 }

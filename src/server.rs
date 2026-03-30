@@ -1,10 +1,12 @@
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 
 use crate::ServerArgs;
+use crate::flow::{DisguiseFlow, peer_ack_target};
 use crate::packet::{
     TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN, TcpHeaderFields, build_ipv4_tcp_packet,
     flags_to_string,
@@ -20,7 +22,7 @@ struct ConnectionKey {
     server_port: u16,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct PendingHandshake {
     client_isn: u32,
     server_isn: u32,
@@ -29,7 +31,14 @@ struct PendingHandshake {
     retries: u32,
 }
 
+#[derive(Debug)]
+struct EstablishedConnection {
+    flow: DisguiseFlow,
+    udp_socket: UdpSocket,
+}
+
 pub fn run(args: ServerArgs) -> Result<()> {
+    let udp_target = resolve_udp_target(&args)?;
     let sender = RawSocket::tcp_sender()?;
     let receiver = RawSocket::tcp_receiver(Duration::from_millis(args.poll_timeout_ms))?;
 
@@ -41,16 +50,21 @@ pub fn run(args: ServerArgs) -> Result<()> {
         "[server] ensure the kernel does not emit TCP RST for destination port {} before running this server",
         args.listen_port
     );
+    if let Some(target) = udp_target {
+        println!("[server] relay mode enabled, udp target={}", target);
+    }
 
     let mut pending = HashMap::<ConnectionKey, PendingHandshake>::new();
-    let mut established = 0_usize;
+    let mut established_count = 0_usize;
+    let mut established = HashMap::<ConnectionKey, EstablishedConnection>::new();
     let mut buffer = [0_u8; 65_535];
+    let mut udp_buffer = [0_u8; 65_535];
     let resend_interval = Duration::from_millis(args.synack_interval_ms);
 
     loop {
-        if let Some(packet) =
-            receiver.recv_tcp_filtered(&mut buffer, |p| p.matches_listener(args.listen_ip, args.listen_port))?
-        {
+        if let Some(packet) = receiver.recv_tcp_filtered(&mut buffer, |p| {
+            p.matches_listener(args.listen_ip, args.listen_port)
+        })? {
             let key = ConnectionKey {
                 client_ip: packet.ip.src,
                 client_port: packet.tcp.src_port,
@@ -60,14 +74,23 @@ pub fn run(args: ServerArgs) -> Result<()> {
 
             if packet.tcp.flags & TCP_FLAG_RST != 0 {
                 pending.remove(&key);
-                println!(
-                    "[server] drop state on peer RST from {}",
-                    format_socket(packet.ip.src, packet.tcp.src_port)
-                );
+                let relay_state = established.remove(&key);
+                if relay_state.is_some() {
+                    println!(
+                        "[server] drop established relay on peer RST from {}",
+                        format_socket(packet.ip.src, packet.tcp.src_port)
+                    );
+                } else {
+                    println!(
+                        "[server] drop state on peer RST from {}",
+                        format_socket(packet.ip.src, packet.tcp.src_port)
+                    );
+                }
                 continue;
             }
 
             if packet.tcp.flags & TCP_FLAG_SYN != 0 && packet.tcp.flags & TCP_FLAG_ACK == 0 {
+                established.remove(&key);
                 let needs_refresh = pending
                     .get(&key)
                     .map(|state| state.client_isn != packet.tcp.sequence_number)
@@ -104,14 +127,60 @@ pub fn run(args: ServerArgs) -> Result<()> {
                 continue;
             }
 
+            if let Some(connection) = established.get_mut(&key) {
+                if !packet.tcp.payload.is_empty() {
+                    connection.flow.observe_peer_data(
+                        packet.tcp.flags,
+                        packet.tcp.sequence_number,
+                        packet.tcp.payload.len(),
+                    );
+                    let sent = connection
+                        .udp_socket
+                        .send(packet.tcp.payload)
+                        .with_context(|| {
+                            format!(
+                                "failed to forward payload from {} to udp target",
+                                format_socket(packet.ip.src, packet.tcp.src_port)
+                            )
+                        })?;
+                    if sent != packet.tcp.payload.len() {
+                        bail!(
+                            "short write on UDP socket: expected {}, sent {}",
+                            packet.tcp.payload.len(),
+                            sent
+                        );
+                    }
+                    println!(
+                        "[server] raw {} bytes from {} seq={} ack={} -> udp target",
+                        packet.tcp.payload.len(),
+                        format_socket(packet.ip.src, packet.tcp.src_port),
+                        packet.tcp.sequence_number,
+                        packet.tcp.acknowledgement_number
+                    );
+
+                    if connection.flow.should_send_disguise_ack(
+                        packet.tcp.sequence_number,
+                        packet.tcp.payload.len(),
+                    ) {
+                        let (seq, ack) = connection.flow.send_ack_only(
+                            &sender,
+                            SocketAddrV4::new(key.server_ip, key.server_port),
+                            SocketAddrV4::new(key.client_ip, key.client_port),
+                        )?;
+                        println!("[server] send disguise ACK seq={} ack={}", seq, ack);
+                    }
+                }
+                continue;
+            }
+
             if packet.tcp.flags & TCP_FLAG_ACK != 0 {
-                if let Some(state) = pending.get(&key) {
+                if let Some(state) = pending.get(&key).copied() {
                     let expected_ack = state.server_isn.wrapping_add(1);
                     let expected_seq = state.client_isn.wrapping_add(1);
                     if packet.tcp.acknowledgement_number == expected_ack
                         && packet.tcp.sequence_number == expected_seq
                     {
-                        established += 1;
+                        established_count += 1;
                         println!(
                             "[server] handshake established with {} seq={} ack={}",
                             format_socket(packet.ip.src, packet.tcp.src_port),
@@ -120,11 +189,12 @@ pub fn run(args: ServerArgs) -> Result<()> {
                         );
                         pending.remove(&key);
 
-                        if args.accept_count != 0 && established >= args.accept_count {
-                            println!(
-                                "[server] reached accept_count={}, exit",
-                                args.accept_count
-                            );
+                        if let Some(target) = udp_target {
+                            let connection =
+                                establish_udp_relay(target, key, state, &packet, args.disguise_ack_percent)?;
+                            established.insert(key, connection);
+                        } else if args.accept_count != 0 && established_count >= args.accept_count {
+                            println!("[server] reached accept_count={}, exit", args.accept_count);
                             return Ok(());
                         }
                     } else {
@@ -173,7 +243,58 @@ pub fn run(args: ServerArgs) -> Result<()> {
                 args.synack_retries
             );
         }
+
+        poll_udp_replies(&sender, &mut established, &mut udp_buffer)?;
     }
+}
+
+fn resolve_udp_target(args: &ServerArgs) -> Result<Option<SocketAddrV4>> {
+    match (args.udp_target_ip, args.udp_target_port) {
+        (Some(ip), Some(port)) => Ok(Some(SocketAddrV4::new(ip, port))),
+        (None, None) => Ok(None),
+        _ => bail!("--udp-target-ip and --udp-target-port must be set together"),
+    }
+}
+
+fn establish_udp_relay(
+    udp_target: SocketAddrV4,
+    key: ConnectionKey,
+    state: PendingHandshake,
+    packet: &crate::packet::ParsedIpv4TcpPacket<'_>,
+    disguise_ack_percent: u8,
+) -> Result<EstablishedConnection> {
+    let udp_socket =
+        UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).with_context(|| {
+            format!(
+                "failed to bind relay UDP socket for client {}",
+                format_socket(key.client_ip, key.client_port)
+            )
+        })?;
+    udp_socket
+        .connect(udp_target)
+        .with_context(|| format!("failed to connect relay UDP socket to {}", udp_target))?;
+    udp_socket
+        .set_nonblocking(true)
+        .context("failed to switch relay UDP socket into nonblocking mode")?;
+    println!(
+        "[server] relay established for {} -> udp {}",
+        format_socket(key.client_ip, key.client_port),
+        udp_target
+    );
+    Ok(EstablishedConnection {
+        flow: DisguiseFlow::new(
+            state.server_isn.wrapping_add(1),
+            peer_ack_target(
+                packet.tcp.sequence_number,
+                packet.tcp.flags,
+                packet.tcp.payload.len(),
+            ),
+            state.window_size,
+            state.server_isn,
+            disguise_ack_percent,
+        ),
+        udp_socket,
+    })
 }
 
 fn send_syn_ack(sender: &RawSocket, key: ConnectionKey, state: &PendingHandshake) -> Result<()> {
@@ -192,4 +313,45 @@ fn send_syn_ack(sender: &RawSocket, key: ConnectionKey, state: &PendingHandshake
         next_ip_identification(state.server_isn, state.client_isn),
     );
     sender.send_to(&packet, SocketAddrV4::new(key.client_ip, key.client_port))
+}
+
+fn poll_udp_replies(
+    sender: &RawSocket,
+    established: &mut HashMap<ConnectionKey, EstablishedConnection>,
+    udp_buffer: &mut [u8],
+) -> Result<()> {
+    let keys: Vec<_> = established.keys().copied().collect();
+    for key in keys {
+        let Some(connection) = established.get_mut(&key) else {
+            continue;
+        };
+
+        match connection.udp_socket.recv(udp_buffer) {
+            Ok(size) => {
+                let (seq, ack) = connection.flow.send_payload(
+                    sender,
+                    SocketAddrV4::new(key.server_ip, key.server_port),
+                    SocketAddrV4::new(key.client_ip, key.client_port),
+                    &udp_buffer[..size],
+                )?;
+                println!(
+                    "[server] udp {} bytes for {} -> raw seq={} ack={}",
+                    size,
+                    format_socket(key.client_ip, key.client_port),
+                    seq,
+                    ack
+                );
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to receive reply from udp target for {}",
+                        format_socket(key.client_ip, key.client_port)
+                    )
+                });
+            }
+        }
+    }
+    Ok(())
 }

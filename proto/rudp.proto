@@ -7,9 +7,11 @@ message Packet {
 
     uint32 src_port = 2;
 
-    string md5 = 3;
+    uint32 seq = 3;
 
     bytes data = 4;
 
-    bytes padding = 5;
+    string md5 = 5;
+
+    bytes padding = 6;
 }

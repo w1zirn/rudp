@@ -33,7 +33,7 @@ pub struct TcpSegment<'a> {
     pub acknowledgement_number: u32,
     pub flags: u8,
     pub window_size: u16,
-    pub _payload: &'a [u8],
+    pub payload: &'a [u8],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -131,7 +131,7 @@ pub fn parse_ipv4_tcp(packet: &[u8]) -> Option<ParsedIpv4TcpPacket<'_>> {
             acknowledgement_number: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
             flags: tcp[13],
             window_size: u16::from_be_bytes([tcp[14], tcp[15]]),
-            _payload: &tcp[tcp_header_len..],
+            payload: &tcp[tcp_header_len..],
         },
     })
 }
@@ -151,8 +151,7 @@ impl<'a> ParsedIpv4TcpPacket<'a> {
     }
 
     pub fn matches_listener(&self, listen_ip: Ipv4Addr, listen_port: u16) -> bool {
-        self.tcp.dst_port == listen_port
-            && (listen_ip.is_unspecified() || self.ip.dst == listen_ip)
+        self.tcp.dst_port == listen_port && (listen_ip.is_unspecified() || self.ip.dst == listen_ip)
     }
 }
 
