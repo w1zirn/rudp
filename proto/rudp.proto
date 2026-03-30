@@ -3,15 +3,9 @@ syntax = "proto3";
 package rudp;
 
 message Packet {
-    string src_ip = 1;
+    uint32 seq = 1;
 
-    uint32 src_port = 2;
+    bytes data = 2;
 
-    uint32 seq = 3;
-
-    bytes data = 4;
-
-    string md5 = 5;
-
-    bytes padding = 6;
+    bytes padding = 3;
 }

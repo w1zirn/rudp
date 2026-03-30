@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::ServerArgs;
+use crate::crypto::Cipher;
 use crate::flow::{DisguiseFlow, peer_ack_target};
 use crate::packet::{
     TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN, TcpHeaderFields, build_ipv4_tcp_packet,
@@ -31,10 +32,10 @@ struct PendingHandshake {
     retries: u32,
 }
 
-#[derive(Debug)]
 struct EstablishedConnection {
     flow: DisguiseFlow,
     udp_socket: UdpSocket,
+    cipher: Option<Cipher>,
 }
 
 pub fn run(args: ServerArgs) -> Result<()> {
@@ -134,25 +135,43 @@ pub fn run(args: ServerArgs) -> Result<()> {
                         packet.tcp.sequence_number,
                         packet.tcp.payload.len(),
                     );
+
+                    let forward_data = if let Some(ref mut c) = connection.cipher {
+                        match c.decrypt(packet.tcp.sequence_number, packet.tcp.payload) {
+                            Ok(data) => data,
+                            Err(e) => {
+                                println!(
+                                    "[server] drop invalid packet from {} seq={}: {}",
+                                    format_socket(packet.ip.src, packet.tcp.src_port),
+                                    packet.tcp.sequence_number,
+                                    e
+                                );
+                                continue;
+                            }
+                        }
+                    } else {
+                        packet.tcp.payload.to_vec()
+                    };
+
                     let sent = connection
                         .udp_socket
-                        .send(packet.tcp.payload)
+                        .send(&forward_data)
                         .with_context(|| {
                             format!(
                                 "failed to forward payload from {} to udp target",
                                 format_socket(packet.ip.src, packet.tcp.src_port)
                             )
                         })?;
-                    if sent != packet.tcp.payload.len() {
+                    if sent != forward_data.len() {
                         bail!(
                             "short write on UDP socket: expected {}, sent {}",
-                            packet.tcp.payload.len(),
+                            forward_data.len(),
                             sent
                         );
                     }
                     println!(
                         "[server] raw {} bytes from {} seq={} ack={} -> udp target",
-                        packet.tcp.payload.len(),
+                        forward_data.len(),
                         format_socket(packet.ip.src, packet.tcp.src_port),
                         packet.tcp.sequence_number,
                         packet.tcp.acknowledgement_number
@@ -190,8 +209,14 @@ pub fn run(args: ServerArgs) -> Result<()> {
                         pending.remove(&key);
 
                         if let Some(target) = udp_target {
-                            let connection =
-                                establish_udp_relay(target, key, state, &packet, args.disguise_ack_percent)?;
+                            let connection = establish_udp_relay(
+                                target,
+                                key,
+                                state,
+                                &packet,
+                                args.disguise_ack_percent,
+                                args.psk.as_deref(),
+                            )?;
                             established.insert(key, connection);
                         } else if args.accept_count != 0 && established_count >= args.accept_count {
                             println!("[server] reached accept_count={}, exit", args.accept_count);
@@ -262,6 +287,7 @@ fn establish_udp_relay(
     state: PendingHandshake,
     packet: &crate::packet::ParsedIpv4TcpPacket<'_>,
     disguise_ack_percent: u8,
+    psk: Option<&str>,
 ) -> Result<EstablishedConnection> {
     let udp_socket =
         UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).with_context(|| {
@@ -294,6 +320,7 @@ fn establish_udp_relay(
             disguise_ack_percent,
         ),
         udp_socket,
+        cipher: psk.map(Cipher::new),
     })
 }
 
@@ -328,11 +355,16 @@ fn poll_udp_replies(
 
         match connection.udp_socket.recv(udp_buffer) {
             Ok(size) => {
+                let payload = if let Some(ref c) = connection.cipher {
+                    c.encrypt(connection.flow.next_send_seq, &udp_buffer[..size])?
+                } else {
+                    udp_buffer[..size].to_vec()
+                };
                 let (seq, ack) = connection.flow.send_payload(
                     sender,
                     SocketAddrV4::new(key.server_ip, key.server_port),
                     SocketAddrV4::new(key.client_ip, key.client_port),
-                    &udp_buffer[..size],
+                    &payload,
                 )?;
                 println!(
                     "[server] udp {} bytes for {} -> raw seq={} ack={}",

@@ -1,4 +1,5 @@
 mod client;
+mod crypto;
 mod flow;
 mod packet;
 mod raw_socket;
@@ -52,6 +53,8 @@ pub struct ClientArgs {
     pub udp_listen_ip: Ipv4Addr,
     #[arg(long, default_value_t = 10)]
     pub disguise_ack_percent: u8,
+    #[arg(long)]
+    pub psk: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -76,6 +79,8 @@ pub struct ServerArgs {
     pub udp_target_port: Option<u16>,
     #[arg(long, default_value_t = 10)]
     pub disguise_ack_percent: u8,
+    #[arg(long)]
+    pub psk: Option<String>,
 }
 
 fn main() -> Result<()> {

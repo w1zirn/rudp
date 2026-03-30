@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::ClientArgs;
+use crate::crypto::Cipher;
 use crate::flow::{DisguiseFlow, peer_ack_target};
 use crate::packet::{
     TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN, TcpHeaderFields, build_ipv4_tcp_packet,
@@ -143,7 +144,10 @@ pub fn run(args: ClientArgs) -> Result<()> {
                     client_isn,
                     args.disguise_ack_percent,
                 );
-                return run_udp_relay(&sender, &receiver, &udp_socket, local, remote, flow);
+                let cipher = args.psk.as_deref().map(Cipher::new);
+                return run_udp_relay(
+                    &sender, &receiver, &udp_socket, local, remote, flow, cipher,
+                );
             }
 
             if args.linger_ms > 0 {
@@ -212,6 +216,7 @@ fn run_udp_relay(
     local: SocketAddrV4,
     remote: SocketAddrV4,
     mut flow: DisguiseFlow,
+    mut cipher: Option<Cipher>,
 ) -> Result<()> {
     let mut raw_buffer = [0_u8; 65_535];
     let mut udp_buffer = [0_u8; 65_535];
@@ -228,7 +233,12 @@ fn run_udp_relay(
                     }
                 };
                 last_udp_peer = Some(peer);
-                let (seq, ack) = flow.send_payload(sender, local, remote, &udp_buffer[..size])?;
+                let payload = if let Some(ref c) = cipher {
+                    c.encrypt(flow.next_send_seq, &udp_buffer[..size])?
+                } else {
+                    udp_buffer[..size].to_vec()
+                };
+                let (seq, ack) = flow.send_payload(sender, local, remote, &payload)?;
                 println!(
                     "[client] udp {} bytes from {} -> raw seq={} ack={}",
                     size, peer, seq, ack
@@ -262,15 +272,30 @@ fn run_udp_relay(
             packet.tcp.payload.len(),
         );
 
+        let decrypted = if let Some(ref mut c) = cipher {
+            match c.decrypt(packet.tcp.sequence_number, packet.tcp.payload) {
+                Ok(data) => data,
+                Err(e) => {
+                    println!(
+                        "[client] drop invalid packet seq={}: {}",
+                        packet.tcp.sequence_number, e
+                    );
+                    continue;
+                }
+            }
+        } else {
+            packet.tcp.payload.to_vec()
+        };
+
         if let Some(peer) = last_udp_peer {
             udp_socket
-                .send_to(packet.tcp.payload, peer)
+                .send_to(&decrypted, peer)
                 .with_context(|| {
                     format!("failed to forward payload back to local UDP peer {}", peer)
                 })?;
             println!(
                 "[client] raw {} bytes seq={} ack={} -> udp {}",
-                packet.tcp.payload.len(),
+                decrypted.len(),
                 packet.tcp.sequence_number,
                 packet.tcp.acknowledgement_number,
                 peer
@@ -278,7 +303,7 @@ fn run_udp_relay(
         } else {
             println!(
                 "[client] drop {} bytes from raw peer because no local UDP peer has sent data yet",
-                packet.tcp.payload.len()
+                decrypted.len()
             );
         }
 
