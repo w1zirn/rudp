@@ -2,21 +2,14 @@ syntax = "proto3";
 
 package rudp;
 
-// 唯一的包格式，每个数据包都携带 token 用于服务端鉴权
 message Packet {
-    // 认证 token，每包必带
-    // 服务端 xor 解密后先验证此字段是否与配置密钥匹配，不匹配则丢弃
-    string token = 1;
+    string src_ip = 1;
 
-    // 防重放序列号
-    uint64 seq = 2;
+    uint32 src_port = 2;
 
-    // 会话 ID，对应 UDP 客户端连接
-    uint32 conv_id = 3;
+    string md5 = 3;
 
-    // 实际负载数据
     bytes data = 4;
 
-    // 随机 padding：长度 1-10 字节，随机内容，混淆流量特征
     bytes padding = 5;
 }

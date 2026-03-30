@@ -1,47 +1,74 @@
-mod config;
-mod crypto;
-mod anti_replay;
-mod proto;
-mod network;
-mod conv_manager;
-mod conn_info;
 mod client;
+mod packet;
+mod raw_socket;
 mod server;
+mod util;
 
-use clap::Parser;
-use config::Config;
-use log::{info, LevelFilter};
+use std::net::Ipv4Addr;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = Config::parse();
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand};
 
-    let log_level = match config.log_level {
-        0 => LevelFilter::Off,
-        1 => LevelFilter::Error,
-        2 => LevelFilter::Warn,
-        3 => LevelFilter::Info,
-        4 => LevelFilter::Debug,
-        _ => LevelFilter::Trace,
-    };
+#[derive(Debug, Parser)]
+#[command(
+    version,
+    about = "Use raw sockets to replay the TCP three-way handshake."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
 
-    env_logger::Builder::new()
-        .filter_level(log_level)
-        .init();
+#[derive(Debug, Subcommand)]
+enum Command {
+    Client(ClientArgs),
+    Server(ServerArgs),
+}
 
-    info!("Starting rudp...");
+#[derive(Debug, Clone, Args)]
+pub struct ClientArgs {
+    #[arg(long)]
+    pub remote_ip: Ipv4Addr,
+    #[arg(long)]
+    pub remote_port: u16,
+    #[arg(long)]
+    pub source_ip: Option<Ipv4Addr>,
+    #[arg(long)]
+    pub source_port: u16,
+    #[arg(long, default_value_t = 1_500)]
+    pub timeout_ms: u64,
+    #[arg(long, default_value_t = 3)]
+    pub syn_retries: u32,
+    #[arg(long, default_value_t = 64_240)]
+    pub window_size: u16,
+    #[arg(long, default_value_t = 0)]
+    pub linger_ms: u64,
+    #[arg(long, default_value_t = false)]
+    pub send_rst: bool,
+}
 
-    let xor_key = crypto::derive_key(&config.key);
+#[derive(Debug, Clone, Args)]
+pub struct ServerArgs {
+    #[arg(long, default_value_t = Ipv4Addr::UNSPECIFIED)]
+    pub listen_ip: Ipv4Addr,
+    #[arg(long)]
+    pub listen_port: u16,
+    #[arg(long, default_value_t = 250)]
+    pub poll_timeout_ms: u64,
+    #[arg(long, default_value_t = 1_000)]
+    pub synack_interval_ms: u64,
+    #[arg(long, default_value_t = 5)]
+    pub synack_retries: u32,
+    #[arg(long, default_value_t = 64_240)]
+    pub window_size: u16,
+    #[arg(long, default_value_t = 1)]
+    pub accept_count: usize,
+}
 
-    if config.server {
-        info!("Running in server mode...");
-        server::run(config, xor_key).await?;
-    } else if config.client {
-        info!("Running in client mode...");
-        client::run(config, xor_key).await?;
-    } else {
-        println!("Please specify --client (-c) or --server (-s)");
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Client(args) => client::run(args),
+        Command::Server(args) => server::run(args),
     }
-
-    Ok(())
 }
